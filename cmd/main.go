@@ -6,20 +6,24 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
-	preactiso "example.com/m/vendor"
+	"github.com/i2y/dark"
+
+	preactiso "example.com/m/internal/preactiso"
 )
 
 // Route is the server-side route manifest (polyglot-utils README).
 type Route struct {
 	Path      string `json:"path"`
-	Component string `json:"component"` // source entry key in the client manifest
+	Component string `json:"component"` // entry file key, matches bundler manifest
 	Title     string `json:"title"`
 	Default   bool   `json:"default"`
 }
@@ -35,21 +39,30 @@ func main() {
 	manifest := mustJSON[map[string]ManifestEntry]("dist/client/manifest.json")
 	clientEntry := manifest["web/entry-client.tsx"].File
 
-	mux := http.NewServeMux()
+	app, err := dark.New(dark.WithDevMode(true))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer app.Close()
 
-	// Static assets: built client (hashed => immutable) and public (icon).
-	mux.Handle("/assets/", cache(http.StripPrefix("/", http.FileServer(http.Dir("dist/client"))), true))
-	mux.Handle("/icon.svg", fileHandler("dist/client/icon.svg", "image/svg+xml", true))
-	// VitePWA-generated files (manifest + sw + workbox) live at dist/client root.
-	mux.HandleFunc("/manifest.webmanifest", serveDistFile("dist/client/manifest.webmanifest", "application/manifest+json", false))
-	mux.HandleFunc("/sw.js", serveDistFile("dist/client/sw.js", "application/javascript", false))
-	mux.HandleFunc("/registerSW.js", serveDistFile("dist/client/registerSW.js", "application/javascript", false))
-	mux.HandleFunc("/workbox-", serveWorkbox)
+	app.Use(dark.Logger())
+	app.Use(dark.Recover())
 
-	// SPA catch-all: match route (polyglot-utils), SSR the preact-iso app, inject preloads.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	// PWA + built assets (hashed assets => immutable).
+	app.Static("/assets/", "dist/client/assets")
+
+	// SPA catch-all: SSR per request (preact-iso owns client-side nav after hydrate).
+	handler := func(ctx dark.Context) (any, error) {
+		r := ctx.Request()
 		urlPath := r.URL.RequestURI()
 
+		// VitePWA-generated files (sw.js, manifest.webmanifest, workbox-*, icon)
+		// are served straight from the client build output.
+		if serveClientFile(ctx.ResponseWriter(), r) {
+			return nil, nil
+		}
+
+		// 1) match route (polyglot-utils) => preload/404 decision
 		var matched *Route
 		var params *preactiso.Matches
 		for i := range routes {
@@ -60,27 +73,30 @@ func main() {
 			}
 		}
 		if matched == nil {
-			http.NotFound(w, r)
-			return
+			http.NotFound(ctx.ResponseWriter(), r)
+			return nil, nil
 		}
 		if matched.Default && r.URL.Path != "/" && isUnknown(r.URL.Path, routes) {
-			w.WriteHeader(http.StatusNotFound)
+			ctx.ResponseWriter().WriteHeader(http.StatusNotFound)
 		}
 
-		// SSR: runs web/entry-server.tsx (locationStub + prerender) so lazy routes resolve.
+		// 2) SSR the preact-iso app for this URL (locationStub + prerender inside).
 		appHTML, err := renderSSR(urlPath)
 		if err != nil {
-			log.Println("ssr error:", err)
-			http.Error(w, "SSR error", http.StatusInternalServerError)
-			return
+			return nil, err
 		}
 
+		// 3) preload tags for the matched route's chunks (polyglot-utils README step 3).
 		preloads := preloadTags(matched, manifest)
 		title := resolveTitle(matched, params)
 
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, htmlDoc(title, preloads, appHTML, clientEntry))
-	})
+		ctx.SetHeader("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(ctx.ResponseWriter(), htmlDoc(title, preloads, appHTML, clientEntry))
+		return nil, nil
+	}
+
+	app.Get("/", dark.Route{Loader: handler})
+	app.Get("/{rest...}", dark.Route{Loader: handler})
 
 	// Exit when the terminal is closed (SIGHUP) or on interrupt/terminate.
 	sig := make(chan os.Signal, 1)
@@ -91,7 +107,36 @@ func main() {
 	}()
 
 	log.Println("listening on http://localhost:3000")
-	log.Fatal(http.ListenAndServe(":3000", mux))
+	log.Fatal(http.ListenAndServe(":3000", app.MustHandler()))
+}
+
+// serveClientFile serves a file from dist/client if it exists (PWA assets that
+// live at the site root). Returns false when the path is a page route.
+func serveClientFile(w http.ResponseWriter, r *http.Request) bool {
+	p := filepath.Join("dist/client", filepath.Clean("/"+r.URL.Path))
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	ct := mime.TypeByExtension(filepath.Ext(p))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	if strings.EqualFold(filepath.Base(p), "manifest.webmanifest") {
+		ct = "application/manifest+json"
+	}
+	w.Header().Set("Content-Type", ct)
+	if strings.Contains(p, "workbox-") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	_, _ = w.Write(b)
+	return true
 }
 
 func renderSSR(urlPath string) (string, error) {
@@ -178,59 +223,6 @@ func isUnknown(path string, routes []Route) bool {
 		}
 	}
 	return true
-}
-
-func cache(next http.Handler, immutable bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if immutable {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func fileHandler(path, contentType string, immutable bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		if immutable {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		w.Header().Set("Content-Type", contentType)
-		_, _ = w.Write(b)
-	})
-}
-
-func serveDistFile(path, contentType string, immutable bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		if immutable {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		w.Header().Set("Content-Type", contentType)
-		_, _ = w.Write(b)
-	}
-}
-
-func serveWorkbox(w http.ResponseWriter, r *http.Request) {
-	// vite-plugin-pwa emits /workbox-<hash>.js
-	name := strings.TrimPrefix(r.URL.Path, "/")
-	if !strings.HasPrefix(name, "workbox-") || strings.Contains(name, "/") {
-		http.NotFound(w, r)
-		return
-	}
-	serveDistFile("dist/client/"+name, "application/javascript", true)(w, r)
 }
 
 func mustJSON[T any](p string) T {
