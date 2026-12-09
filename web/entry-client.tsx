@@ -1,10 +1,6 @@
 import { hydrate } from "preact-iso";
+import { registerSW } from "virtual:pwa-register";
 import { App } from "./App.tsx";
 
 hydrate(<App />, document.getElementById("app")!);
-
-if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js");
-  });
-}
+registerSW({ immediate: true });
