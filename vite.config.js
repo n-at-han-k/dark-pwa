@@ -96,5 +96,10 @@ export default defineConfig(({ isSsrBuild }) => ({
     manifest: true, // dist/client/.vite/manifest.json
     outDir: "dist/client",
     rollupOptions: { input: "web/entry-client.tsx" }
+  },
+  // The SSR bundle runs from the Nix store where node_modules is absent, so
+  // bundle the runtime deps into dist/server instead of leaving bare imports.
+  ssr: {
+    noExternal: isSsrBuild ? ["preact", "preact-iso", "preact-render-to-string"] : []
   }
 }));
