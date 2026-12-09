@@ -4,8 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build && vite build --ssr web/entry-server.tsx --outDir dist/server",
-    "dev": "go run .",
-    "start": "npm run build && go run ."
+    "dev": "go run ./cmd",
+    "start": "npm run build && go run ./cmd"
   },
   "dependencies": {
     "preact": "^10.27.2",

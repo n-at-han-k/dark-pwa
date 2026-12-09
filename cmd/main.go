@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	preactiso "example.com/m/vendor"
 )
 
 // Route is the server-side route manifest (polyglot-utils README).
@@ -37,7 +39,7 @@ func main() {
 
 	// Static assets: built client (hashed => immutable) and public (icon).
 	mux.Handle("/assets/", cache(http.StripPrefix("/", http.FileServer(http.Dir("dist/client"))), true))
-	mux.Handle("/icon.svg", fileHandler("public/icon.svg", "image/svg+xml", true))
+	mux.Handle("/icon.svg", fileHandler("dist/client/icon.svg", "image/svg+xml", true))
 	// VitePWA-generated files (manifest + sw + workbox) live at dist/client root.
 	mux.HandleFunc("/manifest.webmanifest", serveDistFile("dist/client/manifest.webmanifest", "application/manifest+json", false))
 	mux.HandleFunc("/sw.js", serveDistFile("dist/client/sw.js", "application/javascript", false))
@@ -49,9 +51,10 @@ func main() {
 		urlPath := r.URL.RequestURI()
 
 		var matched *Route
-		var params *Match
+		var params *preactiso.Matches
 		for i := range routes {
-			if m := matchPreactISO(r.URL.Path, routes[i].Path); m != nil {
+			m := &preactiso.Matches{Params: map[string]string{}}
+			if preactiso.Match(r.URL.Path, routes[i].Path, m) != nil {
 				matched, params = &routes[i], m
 				break
 			}
@@ -137,7 +140,7 @@ func preloadTags(r *Route, manifest map[string]ManifestEntry) string {
 	return b.String()
 }
 
-func resolveTitle(r *Route, m *Match) string {
+func resolveTitle(r *Route, m *preactiso.Matches) string {
 	if r == nil {
 		return "App"
 	}
@@ -170,7 +173,7 @@ func isUnknown(path string, routes []Route) bool {
 		if routes[i].Default {
 			continue
 		}
-		if matchPreactISO(path, routes[i].Path) != nil {
+		if preactiso.Match(path, routes[i].Path, &preactiso.Matches{Params: map[string]string{}}) != nil {
 			return false
 		}
 	}

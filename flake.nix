@@ -1,86 +1,77 @@
 {
-  description = "A simple Go package";
+  description = "Dark PWA - preact-iso SSR";
 
-  # Nixpkgs / NixOS version to use.
-  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-26.05/nixexprs.tar.zst";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
 
-  outputs =
-    { self, nixpkgs }:
+  outputs = { self, nixpkgs }:
     let
-
-      # to work with older version of flakes
-      lastModifiedDate = self.lastModifiedDate or self.lastModified or "19700101";
-
-      # Generate a user-friendly version number.
-      version = builtins.substring 0 8 lastModifiedDate;
-
-      # System types to support.
-      supportedSystems = [
-        "x86_64-linux"
-        "x86_64-darwin"
-        "aarch64-linux"
-        "aarch64-darwin"
-      ];
-
-      # Helper function to generate an attrset '{ x86_64-linux = f "x86_64-linux"; ... }'.
+      supportedSystems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
-
-      # Nixpkgs instantiated for supported system types.
-      nixpkgsFor = forAllSystems (system: import nixpkgs { inherit system; });
-
     in
     {
-
-      # Provide some binary packages for selected system types.
-      packages = forAllSystems (
-        system:
+      packages = forAllSystems (system:
         let
-          pkgs = nixpkgsFor.${system};
-        in
-        rec {
-          go-hello = pkgs.buildGoModule {
-            pname = "go-hello";
-            inherit version;
-            # In 'nix develop', we don't need a copy of the source tree
-            # in the Nix store.
+          pkgs = nixpkgs.legacyPackages.${system};
+
+          # Vite build (client + SSR bundle + PWA). dist/ is the build output.
+          web = pkgs.buildNpmPackage {
+            pname = "dark-pwa-web";
+            version = "0.1.0";
             src = ./.;
 
-            # This hash locks the dependencies of this package. It is
-            # necessary because of how Go requires network access to resolve
-            # VCS.  See https://www.tweag.io/blog/2021-03-04-gomod2nix/ for
-            # details. Normally one can build with a fake hash and rely on native Go
-            # mechanisms to tell you what the hash should be or determine what
-            # it should be "out-of-band" with other tooling (eg. gomod2nix).
-            # To begin with it is recommended to set this, but one must
-            # remember to bump this hash when your dependencies change.
-            # vendorHash = pkgs.lib.fakeHash;
+            npmDeps = pkgs.importNpmLock { npmRoot = ./.; };
+            npmConfigHook = pkgs.importNpmLock.npmConfigHook;
 
+            installPhase = ''
+              runHook preInstall
+              mkdir -p $out
+              cp -r dist $out/dist
+              runHook postInstall
+            '';
+          };
+        in
+        rec {
+          dark-pwa = pkgs.buildGoModule {
+            pname = "dark-pwa";
+            version = "0.1.0";
+            src = ./.;
+            subPackages = [ "cmd" ];
             vendorHash = null;
+
+            # Bundle the built web assets next to the binary so the server
+            # finds dist/ at runtime (dist/routes.json is generated at build time).
+            # node is needed at runtime for the SSR bridge (entry-server.js).
+            postInstall = ''
+              mkdir -p $out/share/dark-pwa
+              cp -r ${web}/dist $out/share/dark-pwa/dist
+              mv $out/bin/cmd $out/bin/dark-pwa
+              wrapProgram $out/bin/dark-pwa \
+                --chdir $out/share/dark-pwa \
+                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.nodejs_22 ]}
+            '';
+            nativeBuildInputs = [ pkgs.makeWrapper ];
           };
 
-          # The default package for 'nix build'. This makes sense if the
-          # flake provides only one package or there is a clear "main"
-          # package.
-          default = go-hello;
-        }
-      );
+          default = dark-pwa;
+        });
 
-      # Add dependencies that are only needed for development
-      devShells = forAllSystems (
-        system:
+      apps = forAllSystems (system: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/dark-pwa";
+        };
+      });
+
+      devShells = forAllSystems (system:
         let
-          pkgs = nixpkgsFor.${system};
+          pkgs = nixpkgs.legacyPackages.${system};
         in
         {
           default = pkgs.mkShell {
-            buildInputs = with pkgs; [
-              go
-              gopls
-              gotools
-              go-tools
-            ];
+            packages = with pkgs; [ go gopls gotools go-tools nodejs_22 ];
           };
-        }
-      );
+        });
     };
 }
