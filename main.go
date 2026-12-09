@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 )
 
 // Route is the server-side route manifest (polyglot-utils README).
@@ -33,11 +35,14 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Static assets: built client (hashed => immutable) and public (manifest/sw/icon).
+	// Static assets: built client (hashed => immutable) and public (icon).
 	mux.Handle("/assets/", cache(http.StripPrefix("/", http.FileServer(http.Dir("dist/client"))), true))
-	mux.Handle("/manifest.webmanifest", fileHandler("public/manifest.webmanifest", "application/manifest+json", false))
-	mux.Handle("/sw.js", fileHandler("public/sw.js", "application/javascript", false))
 	mux.Handle("/icon.svg", fileHandler("public/icon.svg", "image/svg+xml", true))
+	// VitePWA-generated files (manifest + sw + workbox) live at dist/client root.
+	mux.HandleFunc("/manifest.webmanifest", serveDistFile("dist/client/manifest.webmanifest", "application/manifest+json", false))
+	mux.HandleFunc("/sw.js", serveDistFile("dist/client/sw.js", "application/javascript", false))
+	mux.HandleFunc("/registerSW.js", serveDistFile("dist/client/registerSW.js", "application/javascript", false))
+	mux.HandleFunc("/workbox-", serveWorkbox)
 
 	// SPA catch-all: match route (polyglot-utils), SSR the preact-iso app, inject preloads.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -74,13 +79,21 @@ func main() {
 		fmt.Fprint(w, htmlDoc(title, preloads, appHTML, clientEntry))
 	})
 
+	// Exit when the terminal is closed (SIGHUP) or on interrupt/terminate.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-sig
+		os.Exit(0)
+	}()
+
 	log.Println("listening on http://localhost:3000")
 	log.Fatal(http.ListenAndServe(":3000", mux))
 }
 
 func renderSSR(urlPath string) (string, error) {
 	// Minimal SSR bridge: call the built server entry. (Production: keep a warm worker.)
-	script := `import { render } from './dist/server/entry-server.mjs';
+	script := `import { render } from './dist/server/entry-server.js';
 const r = await render(process.argv[1]);
 process.stdout.write(JSON.stringify(r));`
 	cmd := exec.Command("node", "--input-type=module", "-e", script, urlPath)
@@ -148,6 +161,7 @@ func htmlDoc(title, preloads, appHTML, clientEntry string) string {
 ` + preloads + `</head><body>
 <div id="app">` + appHTML + `</div>
 <script type="module" src="` + html.EscapeString(clientEntry) + `"></script>
+<script src="/registerSW.js"></script>
 </body></html>`
 }
 
@@ -187,6 +201,33 @@ func fileHandler(path, contentType string, immutable bool) http.Handler {
 		w.Header().Set("Content-Type", contentType)
 		_, _ = w.Write(b)
 	})
+}
+
+func serveDistFile(path, contentType string, immutable bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if immutable {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(b)
+	}
+}
+
+func serveWorkbox(w http.ResponseWriter, r *http.Request) {
+	// vite-plugin-pwa emits /workbox-<hash>.js
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	if !strings.HasPrefix(name, "workbox-") || strings.Contains(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	serveDistFile("dist/client/"+name, "application/javascript", true)(w, r)
 }
 
 func mustJSON[T any](p string) T {

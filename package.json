@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node scripts/build.mjs",
+    "build": "vite build && vite build --ssr web/entry-server.tsx --outDir dist/server",
     "dev": "go run .",
     "start": "npm run build && go run ."
   },
@@ -13,6 +13,8 @@
     "preact-render-to-string": "^6.5.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "@preact/preset-vite": "^2.9.0",
+    "vite": "^6.0.0",
+    "vite-plugin-pwa": "^0.21.0"
   }
 }
